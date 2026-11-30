@@ -31,6 +31,15 @@ the private API/AMQPS from Russia's configured IPv4 address only and block these
 ports over tailnet IPv6; Docker-local traffic and administrative SSH are unaffected.
 The firewall does not modify the WSL host or other Docker namespaces.
 
+The coordinator sidecar sends a WireGuard TSMP probe to the Russia router every
+20 seconds. Outbound traffic lets Tailscale reopen an idle relay path. After
+three missed probes, the sidecar asks its local Tailscale daemon to close and
+reconnect its DERP sessions. With a persistent failure it retries after another
+six missed probes. Docker, the shared namespace, ingress and RabbitMQ stay
+running during each recovery attempt. Look for `coordinator link watchdog` in the
+sidecar logs and correlate with the router's `worker_api` backend status.
+Recovery requires WSL and the router to run with a working direct or relay path.
+
 ## Availability and accepted work
 
 `REQUIRE_AVAILABLE_WORKERS=1` rejects a new upload with gRPC `UNAVAILABLE` when no

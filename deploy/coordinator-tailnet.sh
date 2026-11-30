@@ -9,4 +9,5 @@ iptables -t raw -C PREROUTING -i tailscale0 -p tcp -m multiport --dports 50053,5
     iptables -t raw -I PREROUTING 1 -i tailscale0 -p tcp -m multiport --dports 50053,50056,5671 ! -s "$router" -j DROP
 ip6tables -t raw -C PREROUTING -i tailscale0 -p tcp -m multiport --dports 50053,50056,5671 -j DROP 2>/dev/null ||
     ip6tables -t raw -I PREROUTING 1 -i tailscale0 -p tcp -m multiport --dports 50053,50056,5671 -j DROP
+sh /etc/transcriber/coordinator-link-watchdog.sh &
 exec /usr/local/bin/containerboot

@@ -178,6 +178,7 @@ router-up: config-check
 	$(DOCKER_COMPOSE) up -d --no-build --wait --wait-timeout 60 router
 router-check:
 	sh -n deploy/coordinator-tailnet.sh
+	sh -n deploy/coordinator-link-watchdog.sh
 	docker run --rm --network none -e COORDINATOR_ADDRESS=127.0.0.1 -i --entrypoint sh haproxy:$(HAPROXY_VERSION) -c 'cat > /tmp/router.cfg; haproxy -c -f /tmp/router.cfg' < deploy/router.cfg
 
 .PHONY: test-router-docker

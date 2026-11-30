@@ -14,6 +14,7 @@ services:
       TS_EXTRA_ARGS: "--login-server=${HEADSCALE_LOGIN_SERVER:?Set the existing Headscale URL} --auth-key=file:/run/secrets/headscale-auth --accept-dns=false --accept-routes=false --timeout=60s"
     volumes:
       - ./deploy/coordinator-tailnet.sh:/etc/transcriber/coordinator-tailnet.sh:ro
+      - ./deploy/coordinator-link-watchdog.sh:/etc/transcriber/coordinator-link-watchdog.sh:ro
       - coordinator-tailnet-state:/var/lib/tailscale
       - type: bind
         source: ${HEADSCALE_AUTHKEY_PATH:?Provision a one-use registration key}
