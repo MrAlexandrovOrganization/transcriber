@@ -34,6 +34,11 @@ from whisper.worker_health import report as report_health
 
 logger = logging.getLogger(__name__)
 DRAIN_FILE = Path("/tmp/worker-drained")
+TRANSIENT_RPC_CODES = {
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -365,6 +370,7 @@ class RemoteWorker:
         if self.stop.is_set():
             return False
         lease_lost = threading.Event()
+        lease_verified = threading.Event()
         finished = threading.Event()
         progress = [0.0]
         deadline = time.monotonic() + self.config.max_task_seconds
@@ -375,30 +381,68 @@ class RemoteWorker:
             logger.error("Coordinator returned invalid lease")
             return
 
+        lease_seconds = float(claim.lease_seconds)
+        period = min(lease_seconds / 3.0, 30.0)
+        lease_deadline = [time.monotonic() + lease_seconds]
+
+        def guard():
+            # Independent of the RPC thread, including a stalled transport.
+            while not finished.wait(0.05):
+                if (
+                    self.stop.is_set()
+                    or time.monotonic() >= deadline
+                    or time.monotonic() >= lease_deadline[0]
+                ):
+                    lease_lost.set()
+                    return
+
         def heartbeat():
-            period = min(float(claim.lease_seconds) / 3.0, 30.0)
+            # A successful renewal is committed no earlier than the start of
+            # its RPC.  This deadline is therefore conservative after a reply.
+            # The initial lease was issued before the claim was received, so
+            # the coordinator remains authoritative and fences every write.
             next_heartbeat = 0.0
             while not finished.is_set():
                 if (
                     time.monotonic() >= deadline
                     or self.stop.is_set()
-                    or (self.config.broker_file and self._broker_lost.is_set())
+                    or lease_lost.is_set()
+                    or time.monotonic() >= lease_deadline[0]
                 ):
                     lease_lost.set()
                     return
                 if time.monotonic() >= next_heartbeat:
                     try:
-                        ack = self._call(
-                            self.stub.Heartbeat,
+                        started = time.monotonic()
+                        ack = self.stub.Heartbeat(
                             pb.WorkerHeartbeatRequest(
                                 job_id=claim.job_id,
                                 lease_token=claim.lease_token,
                                 progress_percent=progress[0],
                             ),
+                            timeout=min(self.config.rpc_timeout, period),
+                            metadata=self._metadata,
                         )
                         if not ack.accepted:
                             lease_lost.set()
                             return
+                        if lease_lost.is_set():
+                            return
+                        lease_deadline[0] = started + lease_seconds
+                        if time.monotonic() >= lease_deadline[0]:
+                            lease_lost.set()
+                            return
+                        lease_verified.set()
+                    except grpc.RpcError as exc:
+                        if exc.code() not in TRANSIENT_RPC_CODES:
+                            lease_lost.set()
+                            return
+                        next_heartbeat = time.monotonic() + min(period / 2.0, 1.0)
+                        logger.warning(
+                            "Worker heartbeat temporarily unavailable; retry scheduled",
+                            extra=failure_fields(exc),
+                        )
+                        continue
                     except Exception:
                         lease_lost.set()
                         return
@@ -408,6 +452,8 @@ class RemoteWorker:
         thread = threading.Thread(
             target=heartbeat, name="worker-heartbeat", daemon=True
         )
+        guard_thread = threading.Thread(target=guard, name="lease-guard", daemon=True)
+        guard_thread.start()
         thread.start()
         tracer = trace.get_tracer("transcriber.remote-worker")
         try:
@@ -416,7 +462,21 @@ class RemoteWorker:
                 kind=SpanKind.CONSUMER,
                 context=context_from_carrier(claim.traceparent, claim.tracestate),
             ):
-                return self._process(request, claim, lease_lost, progress)
+                # The initial server-issued lease was already ageing while
+                # the claim crossed the network; obtain a confirmed renewal
+                # before starting download or inference.
+                while not lease_verified.wait(0.05):
+                    if lease_lost.is_set() or self.stop.is_set():
+                        raise InferenceStopped()
+                return self._process(
+                    request,
+                    claim,
+                    lease_lost,
+                    progress,
+                    lease_deadline,
+                    deadline,
+                    period,
+                )
         except InferenceStopped:
             logger.info("Worker task stopped or lease lost")
             return False
@@ -429,9 +489,12 @@ class RemoteWorker:
             return self._fail(request, lease_lost, "inference_failed", True)
         finally:
             finished.set()
-            thread.join(timeout=self.config.rpc_timeout + 1.0)
+            guard_thread.join(timeout=1.0)
+            thread.join(timeout=min(self.config.rpc_timeout, period) + 1.0)
 
-    def _process(self, request, claim, lease_lost, progress):
+    def _process(
+        self, request, claim, lease_lost, progress, lease_deadline, deadline, period
+    ):
         if claim.input_size <= 0 or claim.input_size > self.config.max_input_bytes:
             raise ValueError("Invalid input size")
         # Never derive a filesystem path from remote job IDs or untrusted formats.
@@ -478,11 +541,32 @@ class RemoteWorker:
             )
             if completion.ByteSize() > MAX_RESULT_BYTES:
                 raise ValueError("Transcription result exceeds protocol limit")
-            ack = self._call(self.stub.Complete, completion)
+            while not lease_lost.is_set() and not self.stop.is_set():
+                remaining = min(lease_deadline[0], deadline) - time.monotonic()
+                if remaining <= 0:
+                    lease_lost.set()
+                    return False
+                try:
+                    ack = self.stub.Complete(
+                        completion,
+                        timeout=min(self.config.rpc_timeout, period, remaining),
+                        metadata=self._metadata,
+                    )
+                    break
+                except grpc.RpcError as exc:
+                    if exc.code() not in TRANSIENT_RPC_CODES:
+                        raise
+                    logger.warning(
+                        "Worker completion temporarily unavailable; retry scheduled",
+                        extra=failure_fields(exc),
+                    )
+                    lease_lost.wait(min(period / 2.0, 1.0))
+            else:
+                return False
             logger.info(
                 "Worker result accepted: worker=%s job=%s"
                 if ack.accepted
-                else "Worker result rejected after lease loss: worker=%s job=%s",
+                else "Worker result not accepted (lease lost or already completed): worker=%s job=%s",
                 self.config.worker_id,
                 claim.job_id,
             )

@@ -349,6 +349,25 @@ See [migration and rollback](docs/hostkey-russia-migration.md).
 
 ## Worker failure diagnostics and recovery
 
+The worker retries transient heartbeat failures within a conservative local
+lease window. A separate monotonic guard stops inference when that window
+expires, even if an RPC is stalled; the coordinator remains authoritative and
+rejects stale leases. Transient errors sending a completed result are retried
+with the same payload while that lease window remains valid. If the completion
+reply was lost after commit, a later rejection cannot identify whether the job
+was completed or the lease was lost; the broker delivery remains unsettled and
+the coordinator discards any redelivery for an already completed job.
+A disconnected RabbitMQ consumer may finish its current
+attempt while its coordinator lease remains live: redelivered messages cannot
+claim that attempt, and completion remains fenced by the server. Sustained
+coordinator failures still exhaust attempts and require client recovery.
+
+The coordinator tailnet sidecar runs under Docker's init process to reap orphaned
+watchdog and healthcheck children. Applying this Compose setting requires
+recreating that sidecar and its namespace-sharing services through the documented
+coordinator delivery procedure; a source deployment alone does not recreate it.
+Monitor process counts after rollout to verify actual behavior.
+
 Worker retry logs include `error_type`, gRPC `rpc_code` when available,
 `retry_attempt` and `retry_in_seconds`. These diagnostics omit exception messages,
 request contents and credentials. Unexpected iteration failures remain ERROR and

@@ -20,6 +20,11 @@ class Offline(grpc.RpcError):
     pass
 
 
+class Transient(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
+
+
 class FakeStub:
     def __init__(self):
         self.heartbeats = []
@@ -389,6 +394,189 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(stub.failed, [])
         if engine.path:
             self.assertFalse(engine.path.exists())
+
+    def test_temporary_heartbeat_failure_recovers_during_same_attempt(self):
+        stub = FakeStub()
+        original = stub.Heartbeat
+        calls = []
+
+        def heartbeat(request, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                stub.heartbeat_seen.set()
+                raise Transient()
+            return original(request, **kwargs)
+
+        stub.Heartbeat = heartbeat
+        engine = FakeEngine(stub, wait=0.6)
+        worker = RemoteWorker(
+            config(), stub, engine, "synthetic-worker-token-at-least-32-characters"
+        )
+        with self.assertLogs("whisper.remote_worker", level="WARNING"):
+            self.assertTrue(worker.process(claim()))
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(len(stub.completed), 1)
+        self.assertEqual(stub.failed, [])
+
+    def test_broker_disconnect_does_not_cancel_live_fenced_lease(self):
+        stub = FakeStub()
+        engine = FakeEngine(stub, wait=0.4)
+        worker = RemoteWorker(
+            config(broker_file="/synthetic"),
+            stub,
+            engine,
+            "synthetic-worker-token-at-least-32-characters",
+        )
+        worker._broker_lost.set()
+        self.assertTrue(worker.process(claim()))
+        self.assertEqual(len(stub.completed), 1)
+
+    def test_broker_disconnect_does_not_override_lease_rejection(self):
+        stub = FakeStub()
+        original = stub.Heartbeat
+
+        def heartbeat(request, **kwargs):
+            if stub.heartbeats:
+                stub.accepted = False
+            return original(request, **kwargs)
+
+        stub.Heartbeat = heartbeat
+        engine = FakeEngine(stub, wait=2)
+        worker = RemoteWorker(
+            config(broker_file="/synthetic"),
+            stub,
+            engine,
+            "synthetic-worker-token-at-least-32-characters",
+        )
+        worker._broker_lost.set()
+        self.assertFalse(worker.process(claim()))
+        self.assertEqual(stub.completed, [])
+        self.assertEqual(stub.failed, [])
+
+    def test_repeated_temporary_heartbeat_errors_stop_at_lease_deadline(self):
+        stub = FakeStub()
+        calls = []
+
+        def heartbeat(_request, **_kwargs):
+            calls.append(1)
+            stub.heartbeat_seen.set()
+            raise Transient()
+
+        stub.Heartbeat = heartbeat
+        engine = FakeEngine(stub, wait=5)
+        worker = RemoteWorker(
+            config(), stub, engine, "synthetic-worker-token-at-least-32-characters"
+        )
+        start = time.monotonic()
+        with self.assertLogs("whisper.remote_worker", level="WARNING"):
+            self.assertFalse(worker.process(claim()))
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(stub.completed, [])
+        self.assertEqual(stub.failed, [])
+
+    def test_completion_retries_same_payload_after_transient_rpc_error(self):
+        stub = FakeStub()
+        original = stub.Complete
+        calls = []
+
+        def complete(request, **kwargs):
+            calls.append(request.SerializeToString())
+            if len(calls) == 1:
+                raise Transient()
+            return original(request, **kwargs)
+
+        stub.Complete = complete
+        worker = RemoteWorker(
+            config(),
+            stub,
+            FakeEngine(stub),
+            "synthetic-worker-token-at-least-32-characters",
+        )
+        with self.assertLogs("whisper.remote_worker", level="WARNING"):
+            self.assertTrue(worker.process(claim()))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(len(stub.completed), 1)
+        self.assertEqual(stub.failed, [])
+
+    def test_ambiguous_completion_rejection_is_not_reported_as_success(self):
+        stub = FakeStub()
+        calls = []
+
+        def complete(request, **kwargs):
+            calls.append(request.SerializeToString())
+            if len(calls) == 1:
+                raise Transient()  # The server may have committed before the response was lost.
+            return pb.WorkerAck(accepted=False)
+
+        stub.Complete = complete
+        worker = RemoteWorker(
+            config(),
+            stub,
+            FakeEngine(stub),
+            "synthetic-worker-token-at-least-32-characters",
+        )
+        with self.assertLogs("whisper.remote_worker", level="WARNING"):
+            self.assertFalse(worker.process(claim()))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(stub.failed, [])
+
+    def test_completion_retries_stop_when_lease_expires(self):
+        stub = FakeStub()
+        calls = []
+
+        def complete(_request, **kwargs):
+            calls.append(kwargs["timeout"])
+            raise Transient()
+
+        def heartbeat(request, **kwargs):
+            stub.heartbeat_seen.set()
+            if calls:
+                raise Transient()
+            return pb.WorkerAck(accepted=True)
+
+        stub.Complete = complete
+        stub.Heartbeat = heartbeat
+        worker = RemoteWorker(
+            config(),
+            stub,
+            FakeEngine(stub),
+            "synthetic-worker-token-at-least-32-characters",
+        )
+        with self.assertLogs("whisper.remote_worker", level="WARNING"):
+            self.assertFalse(worker.process(claim()))
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(all(timeout <= 1 / 3 for timeout in calls))
+        self.assertEqual(stub.failed, [])
+
+    def test_stalled_heartbeat_stops_inference_at_local_lease_deadline(self):
+        stub = FakeStub()
+        release = threading.Event()
+        timed_out = []
+
+        def heartbeat(_request, **kwargs):
+            timed_out.append(kwargs["timeout"])
+            stub.heartbeat_seen.set()
+            release.wait(5)
+            return pb.WorkerAck(accepted=True)
+
+        stub.Heartbeat = heartbeat
+        engine = FakeEngine(stub, wait=5)
+        worker = RemoteWorker(
+            config(), stub, engine, "synthetic-worker-token-at-least-32-characters"
+        )
+        start = time.monotonic()
+        try:
+            self.assertFalse(worker.process(claim()))
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertLessEqual(timed_out[0], 1 / 3)
+            self.assertFalse(engine.active.is_set())
+            self.assertEqual(stub.completed, [])
+            self.assertEqual(stub.failed, [])
+        finally:
+            release.set()
 
     def test_lease_reassigned_during_inference_discards_result(self):
         stub = FakeStub()

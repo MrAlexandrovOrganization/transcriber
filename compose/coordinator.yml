@@ -5,6 +5,9 @@ services:
     container_name: "${CONTAINER_NAME_PREFIX:-}transcriber-coordinator-tailnet"
     hostname: ${COORDINATOR_TAILNET_HOSTNAME:?Set a stable coordinator hostname}
     restart: unless-stopped
+    # containerboot is not an init: orphaned healthcheck/watchdog children
+    # must be adopted and reaped even while tailscaled remains running.
+    init: true
     entrypoint: [sh, /etc/transcriber/coordinator-tailnet.sh]
     environment:
       ROUTER_TAILNET_ADDRESS: ${ROUTER_TAILNET_ADDRESS:?Set the stable router IPv4 address}

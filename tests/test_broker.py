@@ -93,6 +93,11 @@ class GateEngine:
                 self.active -= 1
 
 
+class LostCompletionReply(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
+
+
 @unittest.skipUnless(
     legacy.DSN and BROKER_FILE,
     "Set isolated PostgreSQL and RabbitMQ test configuration",
@@ -387,6 +392,63 @@ class RabbitIntegrationTests(unittest.TestCase):
         engine.gate.set()
         self.wait(lambda: self.store.get_job(job).status == "done")
         self.assertEqual(self.store.get_job(job).attempts, 1)
+
+    def test_closed_broker_connection_finishes_live_fenced_attempt(self):
+        job = self.submit()
+        self.store._lease_seconds = 3
+        self.publish()
+        connections = []
+        original_connect = BrokerConfig.connect
+
+        async def record_connection(config):
+            connection = await original_connect(config)
+            connections.append((asyncio.get_running_loop(), connection))
+            return connection
+
+        engine = GateEngine()
+        with patch.object(BrokerConfig, "connect", record_connection):
+            first = self.start_pool("wsl-cpu", 1, engine)
+            self.wait(lambda: engine.active == 1 and self.ready(first))
+            loop, connection = connections[0]
+            asyncio.run_coroutine_threadsafe(connection.close(), loop).result(timeout=5)
+            self.wait(lambda: first.workers[0]._broker_lost.is_set())
+            # A second consumer sees redelivery but must not take over a live lease.
+            second = self.start_pool("mac-primary", 1, GateEngine())
+            self.wait(lambda: self.ready(second))
+            time.sleep(4)
+            self.assertEqual(self.store.get_job(job).attempts, 1)
+            self.assertEqual(self.store.get_job(job).status, "running")
+            engine.gate.set()
+            self.wait(lambda: self.store.get_job(job).status == "done")
+            self.assertEqual(self.store.get_job(job).attempts, 1)
+
+    def test_completion_reply_lost_after_commit_does_not_duplicate_inference(self):
+        job = self.submit()
+        self.store._lease_seconds = 3
+        self.publish()
+        original_complete = self.fixture.stub.Complete
+        calls = []
+
+        def lose_reply(request, **kwargs):
+            calls.append(request.SerializeToString())
+            response = original_complete(request, **kwargs)
+            if len(calls) == 1:
+                self.assertTrue(response.accepted)
+                raise LostCompletionReply()
+            return response
+
+        self.fixture.stub.Complete = lose_reply
+        gate = threading.Event()
+        gate.set()
+        engine = GateEngine(gate)
+        self.start_pool("wsl-cpu", 1, engine)
+        self.wait(lambda: self.store.get_job(job).status == "done")
+        time.sleep(2)  # Allow the ambiguous delivery to be redelivered/discarded.
+        self.assertEqual(engine.calls, 1)
+        self.assertEqual(self.store.get_job(job).attempts, 1)
+        self.assertEqual(self.store.get_job(job).text, "synthetic transcript")
+        if len(calls) > 1:
+            self.assertEqual(calls[0], calls[1])
 
     def test_drain_racing_with_delivery_does_not_start_a_new_attempt(self):
         job = self.submit()

@@ -6,6 +6,8 @@ import sys
 
 def validate(config):
     for name, service in config["services"].items():
+        if name == "coordinator-tailnet" and service.get("init") is not True:
+            raise ValueError("Coordinator tailnet requires an init to reap children")
         shared = service.get("network_mode", "").startswith(("service:", "container:"))
         if shared and any(
             service.get(key) for key in ("hostname", "networks", "ports")

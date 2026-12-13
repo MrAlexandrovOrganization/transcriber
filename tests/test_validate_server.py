@@ -6,6 +6,12 @@ from scripts.validate_server import validate
 
 
 class ServerConfigurationTests(unittest.TestCase):
+    def test_coordinator_tailnet_requires_init(self):
+        validate({"services": {"coordinator-tailnet": {"init": True}}})
+        for value in (None, False):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate({"services": {"coordinator-tailnet": {"init": value}}})
+
     def test_shared_namespace_rejects_incompatible_docker_options(self):
         for key, value in (
             ("hostname", "conflicting"),
